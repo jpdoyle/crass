@@ -1,0 +1,24 @@
+{
+  "id": "b38c37690",
+  "name": "scromble release build",
+  "command": "cd /home/joe/scromble && nix develop --command cargo build --release 2>&1",
+  "status": "running",
+  "outputPath": ".pi/tasks/01a2a51d-e679-74d8-bb6e-094e4fc86b27-3629359/b38c37690.output",
+  "cwd": "/home/joe/crass",
+  "startTime": 1798067437689,
+  "pid": 3632120,
+  "bytesWritten": 0,
+  "isAgent": false,
+  "surviveReload": false,
+  "notified": false,
+  "notifyOnCompletion": true,
+  "triggerOnCompletion": true,
+  "shellPolicy": {
+    "policy": "inherit",
+    "executable": "/run/current-system/sw/bin/zsh",
+    "argvPrefix": [
+      "-c"
+    ],
+    "dialect": "posix"
+  }
+}
