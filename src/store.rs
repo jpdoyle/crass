@@ -230,7 +230,7 @@ impl Store {
         let serialized =
             serde_json::to_vec(&blob).map_err(|e| format!("serializing head blob failed: {e}"))?;
         let new_head = self.put_blob(password, &serialized)?;
-        self.write_ptr(new_head)?;
+        self.write_ptr(password, new_head)?;
         self.gc_unlocked(new_head, &blob)?;
         if blob.settings.completion_index {
             let names: Vec<&str> = blob.entries.keys().map(|s| s.as_str()).collect();
@@ -239,21 +239,18 @@ impl Store {
         Ok(())
     }
 
-    fn write_ptr(&self, id: u64) -> Result<(), String> {
+    /// Write the (scromble-encrypted) head pointer atomically: encrypt
+    /// via scromble to a tmp name, then rename over `head`.
+    fn write_ptr(&self, password: &Passphrase, id: u64) -> Result<(), String> {
         fs::create_dir_all(self.root.join(TMP)).ok();
+        let json = serde_json::to_vec(&HeadPtr { head: id })
+            .map_err(|e| format!("writing head pointer failed: {e}"))?;
         let tmp = self
             .root
             .join(TMP)
             .join(format!("ptr{:016x}", rand::random::<u128>()));
-        let json = serde_json::to_vec(&HeadPtr { head: id })
-            .map_err(|e| format!("writing head pointer failed: {e}"))?;
-        {
-            let mut f = File::create(&tmp)
-                .map_err(|e| format!("creating {} failed: {e}", tmp.display()))?;
-            f.write_all(&json)
-                .and_then(|_| f.sync_all())
-                .map_err(|e| format!("writing head pointer failed: {e}"))?;
-        }
+        encrypt_to_file(password, &json, &tmp)
+            .map_err(|e| format!("encrypting head pointer failed: {e}"))?;
         fs::rename(&tmp, self.root.join(HEAD))
             .map_err(|e| format!("renaming head pointer failed: {e}"))
     }
@@ -261,7 +258,7 @@ impl Store {
     /// Delete every blob not reachable from the given head blob: the old
     /// head blob, old entry payloads, and partial writes.
     fn gc_unlocked(&self, head_id: u64, head: &HeadBlob) -> Result<(), String> {
-        let mut referenced = referenced_set(head_id, head);
+        let referenced = referenced_set(head_id, head);
         let read = fs::read_dir(self.root.join(BLOBS))
             .map_err(|e| format!("listing blobs failed: {e}"))?;
         for entry in read.flatten() {
@@ -273,7 +270,9 @@ impl Store {
             let Ok(id) = name.parse::<u64>() else {
                 continue;
             };
-            if referenced.remove(&id) {
+            // Delete only blobs nothing reachable points at; referenced
+            // ones stay.
+            if !referenced.contains(&id) {
                 fs::remove_file(entry.path())
                     .map_err(|e| format!("removing {} failed: {e}", entry.path().display()))?;
             }
@@ -374,12 +373,12 @@ impl Store {
         let _guard = self.lock()?;
         let head_id = self.read_head_id(password)?;
         let blob = self.load_unlocked(password)?.0;
-        let mut referenced = referenced_set(head_id, &blob);
+        let referenced = referenced_set(head_id, &blob);
 
         let mut removed = 0;
         for name in self.blob_names()? {
             let id: u64 = name.parse().expect("blob_names returns digits");
-            if referenced.remove(&id) && fs::remove_file(self.blob_path(id)).is_ok() {
+            if !referenced.contains(&id) && fs::remove_file(self.blob_path(id)).is_ok() {
                 removed += 1;
             }
         }
@@ -446,10 +445,10 @@ pub fn merkle_root(entries: &BTreeMap<String, EntryRef>) -> String {
 fn next_roots(blob: &HeadBlob) -> (String, String) {
     let snapshot_root = merkle_root(&blob.entries);
     let history_root = match blob.history.last() {
-        // The chain runs over hex-encoded roots, so that a fresh
-        // recomputation from the stored list is well defined.
+        // The chain runs over hex-encoded roots: H_i = blake2b(H_{i-1} ||
+        // snapshot_root_i), with snapshot_root_i the NEW state's root.
         Some(last) => blake2b(
-            [last.history_root.as_bytes(), last.snapshot_root.as_bytes()]
+            [last.history_root.as_bytes(), snapshot_root.as_bytes()]
                 .concat()
                 .as_slice(),
         )
