@@ -71,6 +71,16 @@ fn setup(tag: &str, pw: &[u8]) -> Option<(PathBuf, Env)> {
 
 fn crass(args: &[&str], stdin: &[u8], store: &PathBuf, env: &Env) -> Output {
     let mut cmd = Command::new(BIN);
+    run_crass(&mut cmd, args, stdin, store, env)
+}
+
+fn crass_with_timeout(args: &[&str], stdin: &[u8], store: &PathBuf, env: &Env) -> Output {
+    let mut cmd = Command::new("timeout");
+    cmd.arg("10").arg(BIN);
+    run_crass(&mut cmd, args, stdin, store, env)
+}
+
+fn run_crass(cmd: &mut Command, args: &[&str], stdin: &[u8], store: &PathBuf, env: &Env) -> Output {
     cmd.args(args).arg("--store").arg(store);
     for (k, v) in env {
         cmd.env(k, v);
@@ -362,5 +372,257 @@ fn entry_name_rules() {
     }
     // show with an invalid name also fails.
     assert!(!crass(&["show", "/abs"], pw, &store, &env).status.success());
+    cleanup(&store);
+}
+
+#[test]
+fn concurrent_init_has_one_winner() {
+    let Some(scromble) = find_scromble() else {
+        eprintln!("skipping: scromble binary not found");
+        return;
+    };
+    let pw = b"init-race-pw\n";
+    let store = temp_store("init-race");
+    let env = vec![(
+        "SCROMBLE".to_string(),
+        scromble.to_string_lossy().into_owned(),
+    )];
+    let mut input = pw.to_vec();
+    input.extend_from_slice(pw);
+
+    let mut children = Vec::new();
+    for _ in 0..4 {
+        let mut cmd = Command::new(BIN);
+        cmd.arg("init").arg("--store").arg(&store);
+        for (k, v) in &env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn concurrent init");
+        child.stdin.take().unwrap().write_all(&input).unwrap();
+        children.push(child);
+    }
+
+    let mut successes = 0;
+    for child in children {
+        let out = child.wait_with_output().expect("wait concurrent init");
+        if out.status.success() {
+            successes += 1;
+        } else {
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("already initialized"),
+                "unexpected init error: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    assert_eq!(successes, 1, "concurrent init must have one winner");
+    crass_ok(&["verify"], pw, &store, &env);
+    cleanup(&store);
+}
+
+#[test]
+fn concurrent_inserts_are_not_lost() {
+    let pw = b"concurrent-pw\n";
+    let Some((store, env)) = setup("concurrent", pw) else {
+        return;
+    };
+
+    let mut children = Vec::new();
+    for i in 0..8 {
+        let name = format!("concurrent-{i}");
+        let value = format!("value-{i}");
+        let mut cmd = Command::new(BIN);
+        cmd.arg("insert")
+            .arg(&name)
+            .arg(&value)
+            .arg("--store")
+            .arg(&store);
+        for (k, v) in &env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn concurrent crass");
+        child.stdin.take().unwrap().write_all(pw).unwrap();
+        children.push(child);
+    }
+    for child in children {
+        let out = child.wait_with_output().expect("wait concurrent crass");
+        assert!(
+            out.status.success(),
+            "concurrent insert failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let listing = String::from_utf8(crass_ok(&["ls"], pw, &store, &env)).unwrap();
+    for i in 0..8 {
+        let name = format!("concurrent-{i}");
+        assert!(
+            listing.lines().any(|line| line == name),
+            "missing {name} after concurrent inserts; ls={listing:?}"
+        );
+    }
+    cleanup(&store);
+}
+
+#[test]
+fn gc_removes_actual_paths_and_reports_errors() {
+    let pw = b"gc-pw\n";
+    let Some((store, env)) = setup("gc-regression", pw) else {
+        return;
+    };
+    crass_ok(&["insert", "keep", "value"], pw, &store, &env);
+
+    // A numeric alias is a real directory entry, not the canonical path
+    // formed by formatting its parsed integer. Include an alias for a
+    // referenced ID to ensure reachability is path-based, not just ID-based.
+    let referenced_alias = blobs(&store)
+        .iter()
+        .find_map(|name| {
+            let id = name.parse::<u64>().ok()?;
+            let alias_name = id.to_string();
+            (alias_name != *name).then(|| store.join("blobs").join(alias_name))
+        })
+        .unwrap();
+    std::fs::write(&referenced_alias, b"stale").unwrap();
+    let alias = store.join("blobs/99");
+    std::fs::write(&alias, b"stale").unwrap();
+    crass_ok(&["gc"], pw, &store, &env);
+    assert!(!referenced_alias.exists(), "gc left a referenced alias");
+    assert!(!alias.exists(), "gc left the numeric alias behind");
+
+    // remove_file failures must not be silently reported as success.
+    let stale_directory = store.join("blobs/100");
+    std::fs::create_dir(&stale_directory).unwrap();
+    let out = crass(&["gc"], pw, &store, &env);
+    assert!(!out.status.success(), "gc ignored a removal error");
+    cleanup(&store);
+}
+
+#[test]
+fn decrypt_drains_noisy_stderr() {
+    let pw = b"noisy-pw\n";
+    let Some((store, env)) = setup("noisy", pw) else {
+        return;
+    };
+    crass_ok(&["insert", "noisy", "value"], pw, &store, &env);
+
+    let real = env
+        .iter()
+        .find(|(key, _)| key == "SCROMBLE")
+        .map(|(_, value)| value.clone())
+        .unwrap();
+    let dir = temp_store("noisy-helpers");
+    let wrapper = dir.join("noisy-scromble.sh");
+    let real = real.replace('\'', "'\\''");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ndd if=/dev/zero bs=65536 count=4 2>/dev/null | tr '\\000' 'x' >&2\nexec '{real}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
+    use std::os::unix::fs::PermissionsExt;
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&wrapper, perms).unwrap();
+
+    let noisy_env = vec![(
+        "SCROMBLE".to_string(),
+        wrapper.to_string_lossy().into_owned(),
+    )];
+    let out = crass_with_timeout(&["show", "noisy"], pw, &store, &noisy_env);
+    assert!(
+        out.status.success(),
+        "noisy scromble failed or deadlocked: status={} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"value");
+    cleanup(&dir);
+    cleanup(&store);
+}
+
+#[test]
+fn edit_rejects_a_concurrent_update() {
+    let pw = b"stale-edit-pw\n";
+    let Some((store, env)) = setup("stale-edit", pw) else {
+        return;
+    };
+    crass_ok(&["insert", "ed", "old-value"], pw, &store, &env);
+
+    let dir = temp_store("stale-edit-helpers");
+    let editor = dir.join("concurrent-editor.sh");
+    std::fs::write(
+        &editor,
+        "#!/bin/sh\nprintf 'editor-value' > \"$1\"\nprintf '%s\\n' \"$CRASS_TEST_PW\" | \"$CRASS_TEST_BIN\" insert ed concurrent-value --store \"$CRASS_TEST_STORE\" || exit $?\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&editor).unwrap().permissions();
+    use std::os::unix::fs::PermissionsExt;
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&editor, perms).unwrap();
+
+    let real = env
+        .iter()
+        .find(|(key, _)| key == "SCROMBLE")
+        .map(|(_, value)| value.clone())
+        .unwrap();
+    let edit_env = vec![
+        ("EDITOR".to_string(), editor.to_string_lossy().into_owned()),
+        ("SCROMBLE".to_string(), real),
+        ("CRASS_TEST_PW".to_string(), "stale-edit-pw".to_string()),
+        ("CRASS_TEST_BIN".to_string(), BIN.to_string()),
+        (
+            "CRASS_TEST_STORE".to_string(),
+            store.to_string_lossy().into_owned(),
+        ),
+    ];
+    let out = crass(&["edit", "ed"], pw, &store, &edit_env);
+    assert!(!out.status.success(), "stale edit unexpectedly succeeded");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("changed while editing"),
+        "unexpected edit error: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        crass_ok(&["show", "ed"], pw, &store, &env),
+        b"concurrent-value"
+    );
+    cleanup(&dir);
+    cleanup(&store);
+}
+
+#[test]
+fn automatic_gc_failure_does_not_rollback_commit() {
+    let pw = b"maintenance-pw\n";
+    let Some((store, env)) = setup("maintenance", pw) else {
+        return;
+    };
+    let stale_directory = store.join("blobs/00000100");
+    std::fs::create_dir(&stale_directory).unwrap();
+
+    let out = crass(&["insert", "after", "value"], pw, &store, &env);
+    assert!(
+        out.status.success(),
+        "committed insert was reported as failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("warning: automatic garbage collection failed"),
+        "missing GC warning: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(crass_ok(&["show", "after"], pw, &store, &env), b"value");
     cleanup(&store);
 }

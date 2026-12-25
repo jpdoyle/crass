@@ -1,8 +1,9 @@
 use secrecy::{ExposeSecret, SecretBox, SecretString};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use zeroize::Zeroizing;
 
 /// A user-typed passphrase. Zeroized on drop.
 pub struct Passphrase(SecretString);
@@ -31,11 +32,10 @@ impl PlainBytes {
         self.0.expose_secret()
     }
 
-    pub fn into_vec(self) -> Vec<u8> {
-        // secrecy 0.10 zeroes on drop; taking the vec out is the documented
-        // escape hatch when the caller needs owned bytes (eg to compare or
-        // to hand to scromble).
-        self.0.expose_secret().clone()
+    pub fn into_zeroizing(self) -> Zeroizing<Vec<u8>> {
+        // Keep the escape hatch for callers that need owned bytes, but make
+        // the returned allocation zeroize on drop too.
+        Zeroizing::new(self.0.expose_secret().clone())
     }
 }
 
@@ -157,25 +157,16 @@ pub fn decrypt_stdout(password: &Passphrase, ciphertext: &Path) -> Result<PlainB
             .map_err(|e| format!("writing passphrase to scromble failed: {e}"))?;
     }
 
-    let mut out = Vec::new();
-    child
-        .stdout
-        .take()
-        .expect("stdout was piped")
-        .read_to_end(&mut out)
-        .map_err(|e| format!("reading scromble output failed: {e}"))?;
-
-    let status = child
-        .wait()
+    // wait_with_output drains stdout and stderr concurrently. Reading only
+    // stdout first can deadlock when a child fills the stderr pipe.
+    let output = child
+        .wait_with_output()
         .map_err(|e| format!("waiting on scromble failed: {e}"))?;
-    if !status.success() {
-        let mut err = String::new();
-        // Small on error paths (scromble decrypt prints one line); read
-        // after the child is done, so no pipe deadlock is possible.
-        let _ = child.stderr.take().map(|mut e| e.read_to_string(&mut err));
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
         return Err(format!("scromble decrypt failed: {}", err.trim()));
     }
-    Ok(PlainBytes::new(out))
+    Ok(PlainBytes::new(output.stdout))
 }
 
 #[cfg(test)]
@@ -205,8 +196,8 @@ mod tests {
         encrypt_to_file(&pw("pw1"), &plaintext, &ct).unwrap();
         assert!(ct.is_file());
 
-        let recovered = decrypt_stdout(&pw("pw1"), &ct).unwrap().into_vec();
-        assert_eq!(recovered, plaintext);
+        let recovered = decrypt_stdout(&pw("pw1"), &ct).unwrap().into_zeroizing();
+        assert_eq!(recovered.as_slice(), plaintext.as_slice());
 
         let wrong = decrypt_stdout(&pw("pw2"), &ct);
         assert!(wrong.is_err());

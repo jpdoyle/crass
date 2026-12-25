@@ -48,14 +48,17 @@ can decrypt and forge. The extra claims are about an adversary with
 
     <store>/
       head               fixed path; scromble-encrypted JSON {head: n}
-      blobs/00000001..   monotonic-counter-named, immutable scromble blobs
+      blobs/00000001..   counter-named, immutable scromble blobs
       tmp/               temp ciphertext; atomic renames only
       index              untrusted plaintext completion index (optional)
 
 `head` points at exactly one *head blob*; every mutation commits a new
 head blob and gc-deletes everything nobody reachable points at (the old
 head blob, old payloads, partial writes). Nothing is committed except
-by providing the top-level entry.
+by providing the top-level entry. All operations flock the store directory
+itself: locking `head` would not work because each commit replaces that file
+by rename. The pointer rename is the commit point; automatic GC and completion
+index maintenance happen afterward and report failures as warnings.
 
 The head blob is JSON, encrypted with scromble like everything else:
 
@@ -121,6 +124,8 @@ Deeper notes:
 - The history list grows by one entry (about 150 bytes) per mutation,
   forever. That is a deliberate tradeoff: it buys an always-verifiable
   provenance chain out of only the current head blob.
+- `crass edit` rejects the final commit if another process changed the entry
+  while the editor was open, rather than silently overwriting that update.
 
 ## What this is
 

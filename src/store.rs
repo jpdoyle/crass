@@ -5,6 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 use crate::scromble::{decrypt_stdout, encrypt_to_file, Passphrase};
 
@@ -114,6 +115,12 @@ impl Store {
             history: Vec::new(),
         };
         let store = Store { root };
+        let _guard = store.lock()?;
+        // Another initializer may have won while this one waited for the
+        // directory lock. The first head check above is only a fast path.
+        if store.root.join(HEAD).exists() {
+            return Err(format!("{} is already initialized", store.root.display()));
+        }
         store.recommit(password, blob)?;
         Ok(store)
     }
@@ -122,31 +129,37 @@ impl Store {
         self.root.join(BLOBS).join(format!("{id:08}"))
     }
 
-    /// Largest counter used so far in the blob directory. Partial writes
-    /// and unreferenced blobs count, so ids stay monotonic across gc.
-    fn max_id(&self) -> u64 {
+    /// Largest counter currently present in the blob directory. Partial
+    /// writes and unreferenced blobs count, so ids are not reused while those
+    /// files exist. GC can remove the highest unreferenced id after a failed
+    /// write, so this is not a permanent global sequence.
+    fn max_id(&self) -> Result<u64, String> {
+        let read = fs::read_dir(self.root.join(BLOBS))
+            .map_err(|e| format!("listing blobs failed: {e}"))?;
         let mut max = 0;
-        if let Ok(read) = fs::read_dir(self.root.join(BLOBS)) {
-            for entry in read.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if let Ok(id) = name.parse::<u64>() {
-                        max = max.max(id);
-                    }
+        for entry in read {
+            let entry = entry.map_err(|e| format!("listing blobs failed: {e}"))?;
+            if let Some(name) = entry.file_name().to_str() {
+                if let Ok(id) = name.parse::<u64>() {
+                    max = max.max(id);
                 }
             }
         }
-        max
+        Ok(max)
     }
 
     /// Encrypt `bytes` through scromble (plaintext via memfd) into a
     /// counter-named blob. The blob is unreferenced on disk until a head
     /// rewrite points at it; gc removes it if we never get there.
     pub(crate) fn put_blob(&self, password: &Passphrase, bytes: &[u8]) -> Result<u64, String> {
-        fs::create_dir_all(self.root.join(TMP)).ok();
+        fs::create_dir_all(self.root.join(TMP))
+            .map_err(|e| format!("creating {} failed: {e}", self.root.join(TMP).display()))?;
 
-        let mut highest = self.max_id();
+        let mut highest = self.max_id()?;
         loop {
-            let candidate = highest + 1;
+            let candidate = highest
+                .checked_add(1)
+                .ok_or_else(|| "blob id space exhausted".to_string())?;
             let path = self.blob_path(candidate);
             let reserved = match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(f) => f,
@@ -231,10 +244,17 @@ impl Store {
             serde_json::to_vec(&blob).map_err(|e| format!("serializing head blob failed: {e}"))?;
         let new_head = self.put_blob(password, &serialized)?;
         self.write_ptr(password, new_head)?;
-        self.gc_unlocked(new_head, &blob)?;
+        // The pointer rename is the commit point. Once it succeeds, a
+        // maintenance failure must not make the caller report that the
+        // mutation was rolled back when it was actually committed.
+        if let Err(e) = self.gc_unlocked(new_head, &blob) {
+            eprintln!("warning: automatic garbage collection failed: {e}");
+        }
         if blob.settings.completion_index {
             let names: Vec<&str> = blob.entries.keys().map(|s| s.as_str()).collect();
-            self.write_index(&names)?;
+            if let Err(e) = self.write_index(&names) {
+                eprintln!("warning: writing completion index failed: {e}");
+            }
         }
         Ok(())
     }
@@ -242,7 +262,8 @@ impl Store {
     /// Write the (scromble-encrypted) head pointer atomically: encrypt
     /// via scromble to a tmp name, then rename over `head`.
     fn write_ptr(&self, password: &Passphrase, id: u64) -> Result<(), String> {
-        fs::create_dir_all(self.root.join(TMP)).ok();
+        fs::create_dir_all(self.root.join(TMP))
+            .map_err(|e| format!("creating {} failed: {e}", self.root.join(TMP).display()))?;
         let json = serde_json::to_vec(&HeadPtr { head: id })
             .map_err(|e| format!("writing head pointer failed: {e}"))?;
         let tmp = self
@@ -257,11 +278,13 @@ impl Store {
 
     /// Delete every blob not reachable from the given head blob: the old
     /// head blob, old entry payloads, and partial writes.
-    fn gc_unlocked(&self, head_id: u64, head: &HeadBlob) -> Result<(), String> {
+    fn gc_unlocked(&self, head_id: u64, head: &HeadBlob) -> Result<usize, String> {
         let referenced = referenced_set(head_id, head);
         let read = fs::read_dir(self.root.join(BLOBS))
             .map_err(|e| format!("listing blobs failed: {e}"))?;
-        for entry in read.flatten() {
+        let mut removed = 0;
+        for entry in read {
+            let entry = entry.map_err(|e| format!("listing blobs failed: {e}"))?;
             let file_name = entry.file_name();
             let Some(name) = file_name.to_str() else {
                 // Not one of our counter names; anything else is left alone.
@@ -271,18 +294,44 @@ impl Store {
                 continue;
             };
             // Delete only blobs nothing reachable points at; referenced
-            // ones stay.
-            if !referenced.contains(&id) {
+            // ones stay. Use the actual directory entry path: numeric aliases
+            // such as "1" and "00000001" are not interchangeable paths.
+            let canonical = name == format!("{id:08}");
+            if !canonical || !referenced.contains(&id) {
                 fs::remove_file(entry.path())
                     .map_err(|e| format!("removing {} failed: {e}", entry.path().display()))?;
+                removed += 1;
             }
         }
-        Ok(())
+        Ok(removed)
+    }
+
+    /// Update the tracking setting and regenerate the completion index as
+    /// one locked operation. Otherwise a concurrent mutation can update the
+    /// index after this command has read its names but before it writes them.
+    pub fn completion(
+        &self,
+        password: &Passphrase,
+        track: Option<bool>,
+    ) -> Result<(bool, usize), String> {
+        let _guard = self.lock()?;
+        if let Some(on) = track {
+            let (mut blob, _) = self.load_unlocked(password)?;
+            blob.settings.completion_index = on;
+            self.recommit(password, blob)?;
+        }
+
+        let (blob, _) = self.load_unlocked(password)?;
+        let names: Vec<&str> = blob.entries.keys().map(|s| s.as_str()).collect();
+        self.write_index(&names)?;
+        Ok((blob.settings.completion_index, names.len()))
     }
 
     /// Rewrite the untrusted plaintext completion index (names only) if
     /// the settings ask for it.
     pub(crate) fn write_index(&self, names: &[&str]) -> Result<(), String> {
+        fs::create_dir_all(self.root.join(TMP))
+            .map_err(|e| format!("creating {} failed: {e}", self.root.join(TMP).display()))?;
         let json = serde_json::to_vec(&names).map_err(|e| format!("{e}"))?;
         let tmp = self
             .root
@@ -300,7 +349,11 @@ impl Store {
 
     /// Decrypt one entry payload and check it against the committed
     /// digest. Returns `None` if the entry does not exist.
-    pub fn entry(&self, password: &Passphrase, name: &str) -> Result<Option<Vec<u8>>, String> {
+    pub fn entry(
+        &self,
+        password: &Passphrase,
+        name: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
         validate_entry_name(name)?;
         let _guard = self.lock()?;
         let blob = self.load_unlocked(password)?.0;
@@ -314,7 +367,7 @@ impl Store {
                  not match the decrypted payload"
             ));
         }
-        Ok(Some(payload.into_vec()))
+        Ok(Some(payload.into_zeroizing()))
     }
 
     /// All entry names, sorted.
@@ -327,11 +380,6 @@ impl Store {
             .keys()
             .cloned()
             .collect())
-    }
-
-    pub fn settings(&self, password: &Passphrase) -> Result<Settings, String> {
-        let _guard = self.lock()?;
-        Ok(self.load_unlocked(password)?.0.settings)
     }
 
     /// Verify the whole store: the commitments (checked by `load`) plus
@@ -348,18 +396,22 @@ impl Store {
         }
 
         let mut stale = 0;
-        if let Ok(read) = fs::read_dir(self.root.join(BLOBS)) {
-            for entry in read.flatten() {
-                let file_name = entry.file_name();
-                let Some(name) = file_name.to_str() else {
-                    continue;
-                };
-                let Ok(id) = name.parse::<u64>() else {
-                    continue;
-                };
-                if id != head_id && !blob.entries.values().any(|e| e.id == id) {
-                    stale += 1;
-                }
+        let read = fs::read_dir(self.root.join(BLOBS))
+            .map_err(|e| format!("listing blobs failed: {e}"))?;
+        for entry in read {
+            let entry = entry.map_err(|e| format!("listing blobs failed: {e}"))?;
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let Ok(id) = name.parse::<u64>() else {
+                continue;
+            };
+            let canonical = name == format!("{id:08}");
+            let referenced =
+                (id == head_id || blob.entries.values().any(|e| e.id == id)) && canonical;
+            if !referenced {
+                stale += 1;
             }
         }
         Ok(VerifyReport {
@@ -371,47 +423,24 @@ impl Store {
     /// Delete all blobs not reachable from the current head.
     pub fn gc(&self, password: &Passphrase) -> Result<usize, String> {
         let _guard = self.lock()?;
-        let head_id = self.read_head_id(password)?;
-        let blob = self.load_unlocked(password)?.0;
-        let referenced = referenced_set(head_id, &blob);
-
-        let mut removed = 0;
-        for name in self.blob_names()? {
-            let id: u64 = name.parse().expect("blob_names returns digits");
-            if !referenced.contains(&id) && fs::remove_file(self.blob_path(id)).is_ok() {
-                removed += 1;
-            }
-        }
-        Ok(removed)
-    }
-
-    fn read_head_id(&self, password: &Passphrase) -> Result<u64, String> {
-        let ptr_bytes = decrypt_stdout(password, &self.root.join(HEAD))?;
-        serde_json::from_slice::<HeadPtr>(ptr_bytes.expose())
-            .map(|p| p.head)
-            .map_err(|e| format!("head pointer is not valid JSON: {e}"))
-    }
-
-    fn blob_names(&self) -> Result<Vec<String>, String> {
-        let read = fs::read_dir(self.root.join(BLOBS))
-            .map_err(|e| format!("listing blobs failed: {e}"))?;
-        Ok(read
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| n.parse::<u64>().is_ok())
-            .collect())
+        let (blob, head_id) = self.load_unlocked(password)?;
+        self.gc_unlocked(head_id, &blob)
     }
 
     fn lock(&self) -> Result<File, String> {
-        let file = OpenOptions::new()
-            .read(true)
-            .open(self.root.join(HEAD))
-            .map_err(|e| format!("opening head for locking failed: {e}"))?;
+        // Lock the store directory, not `head`. Every commit replaces `head`
+        // by rename, so locking its inode would let a second process lock the
+        // new inode while the first process still holds the old one.
+        let file = File::open(&self.root)
+            .map_err(|e| format!("opening store directory for locking failed: {e}"))?;
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err("flock on head failed".to_string());
+            return Err(format!(
+                "flock on store directory failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
-        // The fd closes on drop, which releases the lock: mutations here
-        // finish before another crass process rewrites the head.
+        // The fd closes on drop, which releases the lock. The directory inode
+        // remains stable when head, blobs, and the completion index are replaced.
         Ok(file)
     }
 }
@@ -654,5 +683,19 @@ mod tests {
         assert!(set.remove(&3));
         assert!(set.remove(&4));
         assert!(!set.remove(&5));
+    }
+
+    #[test]
+    fn blob_id_overflow_is_reported() {
+        let root = std::env::temp_dir().join(format!("crass-overflow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(BLOBS)).unwrap();
+        fs::write(root.join(BLOBS).join(u64::MAX.to_string()), b"stale").unwrap();
+        let store = Store { root: root.clone() };
+        let error = store
+            .put_blob(&Passphrase::new("pw".to_string()), b"value")
+            .unwrap_err();
+        assert!(error.contains("blob id space exhausted"), "{error}");
+        fs::remove_dir_all(root).unwrap();
     }
 }

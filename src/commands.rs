@@ -3,9 +3,10 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::process::Command;
+use zeroize::Zeroizing;
 
 use crate::scromble::Passphrase;
-use crate::store::{self, EntryRef, HeadBlob, Store};
+use crate::store::{self, EntryRef, Store};
 
 pub fn init(root: PathBuf, password: &Passphrase) -> Result<(), String> {
     store::Store::create(root, password)?;
@@ -33,7 +34,7 @@ pub fn show(store: &Store, password: &Passphrase, name: &str) -> Result<(), Stri
     };
     let mut stdout = std::io::stdout();
     stdout
-        .write_all(&payload)
+        .write_all(payload.as_slice())
         .map_err(|e| format!("writing to stdout failed: {e}"))?;
     Ok(())
 }
@@ -56,15 +57,16 @@ pub fn insert(
             buf
         }
     };
+    let data = Zeroizing::new(data);
     let name = name.to_string();
     let display = name.clone();
     store.commit(password, move |blob| {
-        let id = store.put_blob(password, &data)?;
+        let id = store.put_blob(password, data.as_slice())?;
         blob.entries.insert(
             name,
             EntryRef {
                 id,
-                digest: blake2b(&data).to_hex().to_string(),
+                digest: blake2b(data.as_slice()).to_hex().to_string(),
             },
         );
         Ok(true)
@@ -133,7 +135,7 @@ pub fn edit(store: &Store, password: &Passphrase, name: &str) -> Result<(), Stri
         .map_err(|e| format!("memfd_create failed: {e}"))?;
     memfd
         .as_file()
-        .write_all(&old)
+        .write_all(old.as_slice())
         .map_err(|e| format!("writing entry to memfd failed: {e}"))?;
     let fd = memfd.as_file().as_raw_fd();
     let pt_path = format!("/proc/{}/fd/{}", std::process::id(), fd);
@@ -158,20 +160,29 @@ pub fn edit(store: &Store, password: &Passphrase, name: &str) -> Result<(), Stri
     f.read_to_end(&mut new)
         .map_err(|e| format!("reading memfd back failed: {e}"))?;
 
-    if new == old {
+    let new = Zeroizing::new(new);
+    if new.as_slice() == old.as_slice() {
         println!("No changes.");
         return Ok(());
     }
 
+    let expected_digest = blake2b(old.as_slice()).to_hex().to_string();
     let name = name.to_string();
     let display = name.clone();
+    let edit_display = display.clone();
     store.commit(password, move |blob| {
-        let id = store.put_blob(password, &new)?;
+        let current_digest = blob.entries.get(&name).map(|r| r.digest.as_str());
+        if current_digest != Some(expected_digest.as_str()) {
+            return Err(format!(
+                "entry {edit_display:?} changed while editing; store not modified"
+            ));
+        }
+        let id = store.put_blob(password, new.as_slice())?;
         blob.entries.insert(
             name,
             EntryRef {
                 id,
-                digest: blake2b(&new).to_hex().to_string(),
+                digest: blake2b(new.as_slice()).to_hex().to_string(),
             },
         );
         Ok(true)
@@ -206,30 +217,17 @@ pub fn completion(
     password: &Passphrase,
     track: Option<String>,
 ) -> Result<(), String> {
-    if let Some(t) = track {
-        let on = match t.as_str() {
-            "on" => true,
-            "off" => false,
-            other => return Err(format!("--track must be on or off (got {other:?})")),
-        };
-        store.commit(password, move |blob: &mut HeadBlob| {
-            blob.settings.completion_index = on;
-            Ok(true)
-        })?;
-    }
-
-    // The index itself is written by the commit above when the setting is
-    // on; regenerating here means an explicit `crass completion` writes one
-    // snapshot regardless of the setting.
-    let tracked = store.settings(password)?.completion_index;
+    let track = match track.as_deref() {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        Some(other) => return Err(format!("--track must be on or off (got {other:?})")),
+        None => None,
+    };
+    let (tracked, count) = store.completion(password, track)?;
     println!(
         "completion index tracking: {}.",
         if tracked { "on" } else { "off" }
     );
-
-    let names = store.names(password)?;
-    let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-    store.write_index(&names)?;
-    println!("Wrote {} names to the completion index.", names.len());
+    println!("Wrote {count} names to the completion index.");
     Ok(())
 }
