@@ -1,3 +1,6 @@
+NOTE!!! this is AI-generated and not yet properly reviewed. Use at your own risk.
+=================================================================================
+
 # crass
 
 ![the idea](https://img.shields.io/badge/pass-but-reasonable-informational)
